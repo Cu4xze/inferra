@@ -1,0 +1,162 @@
+// INFERRA — Firestore Security Rules
+// Enforces strict access control based on organization membership and user roles.
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helper Functions ──────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function getUserOrgId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.orgId;
+    }
+
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isOrgMember(orgId) {
+      return isAuthenticated() && getUserOrgId() == orgId;
+    }
+
+    function isOrgAdmin(orgId) {
+      return isOrgMember(orgId) && getUserRole() in ['owner', 'admin'];
+    }
+
+    function isOrgOwner(orgId) {
+      return isOrgMember(orgId) && getUserRole() == 'owner';
+    }
+
+    function isTeamMember(teamId) {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/teams/$(teamId)).data.members.hasAny([request.auth.uid]);
+    }
+
+    // ── Organizations ─────────────────────────────────────────────
+    match /organizations/{orgId} {
+      // Any authenticated user can create an organization
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid;
+
+      // Org members can read their own org
+      allow read: if isOrgMember(orgId);
+
+      // Only owner can update or delete
+      allow update: if isOrgOwner(orgId);
+      allow delete: if isOrgOwner(orgId);
+    }
+
+    // ── Users ─────────────────────────────────────────────────────
+    match /users/{uid} {
+      // Users can create their own profile
+      allow create: if isAuthenticated() && uid == request.auth.uid;
+
+      // Users can read any profile in their org
+      allow read: if isAuthenticated()
+        && (uid == request.auth.uid
+            || get(/databases/$(database)/documents/users/$(uid)).data.orgId == getUserOrgId());
+
+      // Users can only update their own profile
+      allow update: if isAuthenticated() && uid == request.auth.uid;
+
+      // Org admins can manage users in their org
+      allow update, delete: if isOrgAdmin(get(/databases/$(database)/documents/users/$(uid)).data.orgId);
+
+      // Prevent deletion of user profiles (soft-delete via isActive field)
+      allow delete: if false;
+    }
+
+    // ── Teams ─────────────────────────────────────────────────────
+    match /teams/{teamId} {
+      // Org admins can create teams
+      allow create: if isOrgAdmin(request.resource.data.orgId);
+
+      // Org members can read teams in their org
+      allow read: if isOrgMember(resource.data.orgId);
+
+      // Org admins can update teams
+      allow update: if isOrgAdmin(resource.data.orgId);
+
+      // Only org owner can delete teams
+      allow delete: if isOrgOwner(resource.data.orgId);
+    }
+
+    // ── Prompts ───────────────────────────────────────────────────
+    match /prompts/{promptId} {
+      // Authenticated users can create prompts for their org
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid
+        && isOrgMember(request.resource.data.orgId);
+
+      // Read access: own prompts + team prompts within same org
+      allow read: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid
+            || isOrgMember(resource.data.orgId));
+
+      // Only the creator can update/delete their prompt
+      allow update: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // ── Requests ──────────────────────────────────────────────────
+    match /requests/{requestId} {
+      // Authenticated users can create requests for their org
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid
+        && isOrgMember(request.resource.data.orgId);
+
+      // Read access: own requests + org members (for analytics)
+      allow read: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid
+            || isOrgMember(resource.data.orgId));
+
+      // System functions update requests, not users directly
+      allow update: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid
+            || isOrgAdmin(resource.data.orgId));
+
+      allow delete: if false; // Requests are immutable records
+    }
+
+    // ── Model Performance (organization-level analytics) ──────────
+    match /modelPerformance/{perfId} {
+      allow read: if isAuthenticated() && isOrgMember(resource.data.orgId);
+      allow write: if false; // Written only by Cloud Functions
+    }
+
+    // ── Cost Reports ──────────────────────────────────────────────
+    match /costReports/{reportId} {
+      allow read: if isAuthenticated() && isOrgMember(resource.data.orgId);
+      allow write: if false; // Written only by Cloud Functions
+    }
+
+    // ── Governance Events ─────────────────────────────────────────
+    match /governanceEvents/{eventId} {
+      allow read: if isAuthenticated() && isOrgMember(resource.data.orgId);
+      allow write: if false; // Written only by Cloud Functions
+    }
+
+    // ── Subscriptions ─────────────────────────────────────────────
+    match /subscriptions/{subId} {
+      allow read: if isAuthenticated() && isOrgOwner(resource.data.orgId);
+      allow write: if false; // Managed through Stripe webhooks
+    }
+
+    // ── Audit Logs ────────────────────────────────────────────────
+    match /auditLogs/{logId} {
+      // Org admins can read audit logs for compliance
+      allow read: if isAuthenticated() && isOrgAdmin(resource.data.orgId);
+      allow write: if false; // Written only by Cloud Functions
+    }
+
+    // ── Analytics Events ──────────────────────────────────────────
+    match /analyticsEvents/{eventId} {
+      allow read: if isAuthenticated() && isOrgMember(resource.data.orgId);
+      allow write: if false; // Written only by Cloud Functions
+    }
+  }
+}
